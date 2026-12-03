@@ -39,6 +39,7 @@ import (
 	"github.com/apache/apisix-ingress-controller/internal/provider"
 	sslutils "github.com/apache/apisix-ingress-controller/internal/ssl"
 	internaltypes "github.com/apache/apisix-ingress-controller/internal/types"
+	"github.com/apache/apisix-ingress-controller/internal/utils"
 )
 
 func (t *Translator) fillPluginsFromHTTPRouteFilters(
@@ -49,6 +50,9 @@ func (t *Translator) fillPluginsFromHTTPRouteFilters(
 	tctx *provider.TranslateContext,
 ) error {
 	for _, filter := range filters {
+		if filter.Type != gatewayv1.HTTPRouteFilterExtensionRef && utils.ObjectHasSecretRef(filter) {
+			return fmt.Errorf("%s filter must not hold a $secret:// or $env:// reference", filter.Type)
+		}
 		switch filter.Type {
 		case gatewayv1.HTTPRouteFilterRequestHeaderModifier:
 			t.fillPluginFromHTTPRequestHeaderFilter(plugins, filter.RequestHeaderModifier)
@@ -106,7 +110,7 @@ func setExtensionRefErrorResponse(service *adctypes.Service) {
 	service.Plugins["fault-injection"] = map[string]any{
 		"abort": map[string]any{
 			"http_status": 500,
-			"body":        "ExtensionRef filter could not be resolved",
+			"body":        "route filter could not be applied",
 		},
 	}
 }
