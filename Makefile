@@ -30,7 +30,8 @@ KIND_NAME ?= apisix-ingress-cluster
 KIND_NODE_IMAGE ?= kindest/node:v1.32.2@sha256:f226345927d7e348497136874b6d207e0b32cc52154ad8323129352923a3142f
 
 DASHBOARD_VERSION ?= dev
-ADC_VERSION ?= 0.31.0
+ADC_VERSION ?= 0.33.1
+export ADC_IMAGE ?= ghcr.io/api7/adc:$(ADC_VERSION)
 
 DIR := $(shell pwd)
 
@@ -240,9 +241,8 @@ kind-load-ingress-image:
 
 .PHONY: kind-load-adc-image
 kind-load-adc-image:
-	@docker pull ghcr.io/api7/adc:$(ADC_VERSION)
-	@docker tag ghcr.io/api7/adc:$(ADC_VERSION) ghcr.io/api7/adc:dev
-	$(call kind-load-image,ghcr.io/api7/adc:dev)
+	@docker pull $(ADC_IMAGE)
+	$(call kind-load-image,$(ADC_IMAGE))
 
 .PHONY: pull-infra-images
 pull-infra-images:
@@ -251,7 +251,6 @@ pull-infra-images:
 	@docker pull ghcr.io/api7/api7-ee-3-integrated:$(DASHBOARD_VERSION)
 	@docker pull kennethreitz/httpbin:latest
 	@docker pull jmalloc/echo-server:latest
-	@docker pull ghcr.io/api7/adc:dev
 	@docker pull apache/apisix:dev
 	@docker pull openresty/openresty:1.27.1.2-4-bullseye-fat
 
