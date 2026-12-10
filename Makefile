@@ -30,7 +30,8 @@ KIND_NAME ?= apisix-ingress-cluster
 KIND_NODE_IMAGE ?= kindest/node:v1.32.2@sha256:f226345927d7e348497136874b6d207e0b32cc52154ad8323129352923a3142f
 
 DASHBOARD_VERSION ?= dev
-ADC_VERSION ?= 0.31.0
+ADC_VERSION ?= 0.33.1
+export ADC_IMAGE ?= ghcr.io/api7/adc:$(ADC_VERSION)
 
 DIR := $(shell pwd)
 
@@ -240,9 +241,8 @@ kind-load-ingress-image:
 
 .PHONY: kind-load-adc-image
 kind-load-adc-image:
-	@docker pull ghcr.io/api7/adc:$(ADC_VERSION)
-	@docker tag ghcr.io/api7/adc:$(ADC_VERSION) ghcr.io/api7/adc:dev
-	$(call kind-load-image,ghcr.io/api7/adc:dev)
+	@docker pull $(ADC_IMAGE)
+	$(call kind-load-image,$(ADC_IMAGE))
 
 .PHONY: pull-infra-images
 pull-infra-images:
@@ -251,7 +251,6 @@ pull-infra-images:
 	@docker pull ghcr.io/api7/api7-ee-3-integrated:$(DASHBOARD_VERSION)
 	@docker pull kennethreitz/httpbin:latest
 	@docker pull jmalloc/echo-server:latest
-	@docker pull ghcr.io/api7/adc:dev
 	@docker pull apache/apisix:dev
 	@docker pull openresty/openresty:1.27.1.2-4-bullseye-fat
 
@@ -385,7 +384,10 @@ KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
-ADC_BIN ?= $(LOCALBIN)/adc
+ifneq ($(ADC_VERSION),dev)
+ADC_BIN ?= $(LOCALBIN)/adc-$(ADC_VERSION)
+endif
+export ADC_BIN
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.4.2
@@ -420,12 +422,14 @@ $(GOLANGCI_LINT): $(LOCALBIN)
 
 .PHONY: adc
 adc: $(ADC_BIN) ## Download adc locally if necessary.
-$(ADC_BIN):
 ifeq ($(ADC_VERSION),dev)
 	@echo "ADC_VERSION=dev, skip download"
 else
+$(ADC_BIN): | $(LOCALBIN)
+	tmp=$$(mktemp -d) && \
 	curl -sSfL https://github.com/api7/adc/releases/download/v${ADC_VERSION}/adc_${ADC_VERSION}_${GOOS}_${GOARCH}.tar.gz \
-		| tar -xz -C $(LOCALBIN)
+		| tar -xz -C $$tmp && \
+	mv $$tmp/adc $@ && rm -rf $$tmp
 endif
 
 gofmt: ## Apply go fmt

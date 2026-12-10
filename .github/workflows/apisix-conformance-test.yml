@@ -32,9 +32,6 @@ concurrency:
 permissions:
   pull-requests: write
 
-env:
-  ADC_VERSION: dev
-
 jobs:
   conformance-test:
     env:
