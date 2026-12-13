@@ -1,0 +1,111 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
+	"github.com/apache/apisix-ingress-controller/internal/types"
+)
+
+const sharedTarget = "Service default/api7-dp-manager:7900 gateway group default"
+
+func newConflictTestClient(t *testing.T) (*Client, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var pushed []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ADCServerRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		mu.Lock()
+		pushed = append(pushed, req.Task.Opts.CacheKey)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(adctypes.SyncResult{Status: adctypes.StatusSuccess})
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("ADC_SERVER_URL", server.URL)
+
+	c, err := New(logr.Discard(), "api7ee", time.Second)
+	require.NoError(t, err)
+	return c, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		defer func() { pushed = nil }()
+		return pushed
+	}
+}
+
+func conflictTestConfig(name string, created time.Time) (types.NamespacedNameKind, adctypes.Config) {
+	key := types.NamespacedNameKind{Kind: types.KindGatewayProxy, Namespace: "default", Name: name}
+	return key, adctypes.Config{
+		Name:        key.String(),
+		ServerAddrs: []string{"https://api7-dp-manager:7900"},
+		Targets:     []string{sharedTarget},
+		CreatedAt:   created,
+	}
+}
+
+// TestSyncSkipsGatewayProxyThatSharesATarget covers both push paths: a full sync and an
+// incremental resource push only go to the earliest GatewayProxy of a shared target, so
+// the other one can neither delete nor add anything there.
+func TestSyncSkipsGatewayProxyThatSharesATarget(t *testing.T) {
+	c, pushed := newConflictTestClient(t)
+
+	now := time.Now()
+	firstKey, first := conflictTestConfig("first", now)
+	secondKey, second := conflictTestConfig("second", now.Add(time.Second))
+	for i, entry := range []struct {
+		key types.NamespacedNameKind
+		cfg adctypes.Config
+	}{{firstKey, first}, {secondKey, second}} {
+		gateway := types.NamespacedNameKind{Kind: types.KindGateway, Namespace: "default", Name: entry.key.Name}
+		require.NoError(t, c.UpdateConfig(context.Background(), Task{
+			Key:     gateway,
+			Configs: map[types.NamespacedNameKind]adctypes.Config{entry.key: entry.cfg},
+		}), "config %d", i)
+	}
+
+	_, err := c.Sync(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{first.Name}, pushed())
+
+	route := types.NamespacedNameKind{Kind: types.KindHTTPRoute, Namespace: "default", Name: "route"}
+	require.NoError(t, c.Update(context.Background(), Task{
+		Key:           route,
+		Configs:       map[types.NamespacedNameKind]adctypes.Config{secondKey: second},
+		ResourceTypes: []string{adctypes.TypeService},
+		Resources:     &adctypes.Resources{},
+	}))
+	assert.Empty(t, pushed(), "a resource of the GatewayProxy that lost the target must not be pushed")
+
+	c.ConfigManager.DeleteConfig(firstKey)
+	_, err = c.Sync(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{second.Name}, pushed(), "the next GatewayProxy takes the target over")
+}

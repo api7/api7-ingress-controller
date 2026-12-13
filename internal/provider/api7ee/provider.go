@@ -301,6 +301,7 @@ func (d *api7eeProvider) syncNotify() {
 func (d *api7eeProvider) sync(ctx context.Context) error {
 	statusesMap, err := d.client.Sync(ctx)
 	d.handleADCExecutionErrors(statusesMap)
+	common.ReportTargetConflicts(d.updater, d.client.ConfigManager.List(), d.client.TargetConflicts())
 	return err
 }
 

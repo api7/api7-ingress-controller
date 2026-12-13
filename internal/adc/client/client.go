@@ -325,10 +325,16 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 
 	c.log.V(1).Info("syncing resources with multiple configs", "configs", configs)
 
+	conflicts := c.TargetConflicts()
 	failedMap := map[string]types.ADCExecutionErrors{}
 	var failedConfigs []string
 	for _, config := range configs {
 		name := config.Name
+		if conflict, ok := conflicts[name]; ok {
+			c.log.Info("skipping GatewayProxy that shares a target with another GatewayProxy",
+				"config", name, "holder", conflict.Holder, "targets", conflict.Targets)
+			continue
+		}
 		resources, err := c.GetResources(name)
 		if err != nil {
 			c.log.Error(err, "failed to get resources from store", "name", name)
@@ -429,6 +435,34 @@ func buildSyncArgs(filePath string, task Task, backend string) []string {
 	return BuildADCExecuteArgs(filePath, labels, task.ResourceTypes)
 }
 
+// TargetConflicts returns, keyed by config name, the configs that must not be synced
+// because another config is already synced to one of their targets.
+func (c *Client) TargetConflicts() map[string]common.TargetConflict {
+	return common.ResolveTargetConflicts(c.ConfigManager.List(), func(key types.NamespacedNameKind) bool {
+		return c.ConfigManager.HasResource(key, isGatewayProxyReferrer)
+	})
+}
+
+// withoutTargetConflicts drops the configs that lose a target conflict. Every push goes
+// through it: an incremental push of a losing config would be deleted by the holder's
+// next full sync, and an empty push after its last referrer is gone would delete what
+// the holder synced.
+func (c *Client) withoutTargetConflicts(configs map[types.NamespacedNameKind]adctypes.Config) map[types.NamespacedNameKind]adctypes.Config {
+	conflicts := c.TargetConflicts()
+	if len(conflicts) == 0 {
+		return configs
+	}
+	kept := make(map[types.NamespacedNameKind]adctypes.Config, len(configs))
+	for key, config := range configs {
+		if _, ok := conflicts[config.Name]; ok {
+			c.log.V(1).Info("skipping config that shares a target with another GatewayProxy", "config", config.Name)
+			continue
+		}
+		kept[key] = config
+	}
+	return kept
+}
+
 func (c *Client) sync(ctx context.Context, task Task) error {
 	c.log.V(1).Info("syncing resources", "task", task)
 
@@ -439,6 +473,10 @@ func (c *Client) sync(ctx context.Context, task Task) error {
 
 	if len(task.Configs) == 0 {
 		c.log.Info("no adc configs provided")
+		return nil
+	}
+	task.Configs = c.withoutTargetConflicts(task.Configs)
+	if len(task.Configs) == 0 {
 		return nil
 	}
 

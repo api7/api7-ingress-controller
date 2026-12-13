@@ -52,6 +52,7 @@ func (t *Translator) TranslateGatewayProxyToConfig(tctx *provider.TranslateConte
 	cfg := types.Config{
 		Name:        utils.NamespacedNameKind(gatewayProxy).String(),
 		BackendType: cp.Mode,
+		CreatedAt:   gatewayProxy.CreationTimestamp.Time,
 	}
 
 	if cp.TlsVerify != nil {
@@ -90,6 +91,7 @@ func (t *Translator) TranslateGatewayProxyToConfig(tctx *provider.TranslateConte
 	if cfg.Token == "" {
 		return nil, errors.New("no token found")
 	}
+	cfg.Targets = utils.GatewayProxyTargets(gatewayProxy, cfg.Token)
 
 	endpoints := cp.Endpoints
 	if len(endpoints) > 0 {

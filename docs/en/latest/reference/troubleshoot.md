@@ -54,3 +54,27 @@ curl "http://127.0.0.1:9180/apisix/admin/routes" -H "X-API-KEY: ${ADMIN_API_KEY}
 ```
 
 For reference, see [Admin API](https://apisix.apache.org/docs/apisix/admin-api/).
+
+## GatewayProxy Is Not Synchronized Because of a Target Conflict
+
+Each synchronization replaces everything the Ingress Controller manages on the control plane a `GatewayProxy` points to. If several `GatewayProxy` resources point to the same control plane, they would keep deleting each other's configuration, so the Ingress Controller only synchronizes one of them:
+
+- A `GatewayProxy` referenced by a Gateway or an IngressClass takes precedence over one that is no longer referenced.
+- Otherwise, the earliest created `GatewayProxy` is synchronized, with its namespace and name as the tie-breaker.
+
+The others are not synchronized until the conflict is gone, for example because the synchronized `GatewayProxy` is deleted or points to another control plane. They report the conflict in the `DataPlaneAvailable` condition:
+
+```yaml
+status:
+  conditions:
+  - type: DataPlaneAvailable
+    status: "False"
+    reason: TargetConflict
+    message: "[Service api7/api7-dp-manager:7900 gateway group default] already synced by GatewayProxy default/api7-config; this GatewayProxy is not synced while it shares a target with it"
+```
+
+Two `GatewayProxy` resources share a target when they reference the same Service and port, or list the same endpoint. An endpoint that is a Service DNS name, such as `http://apisix-admin.apisix.svc.cluster.local:9180`, is the same target as a reference to that Service. With API7 Enterprise, a gateway group admin key confines a `GatewayProxy` to its gateway group, so `GatewayProxy` resources using admin keys of different gateway groups do not share a target even if they point to the same control plane.
+
+The admission webhook rejects creating a `GatewayProxy` that shares a target with an existing one, as well as updates that introduce such a conflict.
+
+To resolve the conflict, point every Gateway and IngressClass that should share the control plane and gateway group to a single `GatewayProxy`.

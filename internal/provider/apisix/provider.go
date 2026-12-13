@@ -304,6 +304,7 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 func (d *apisixProvider) sync(ctx context.Context) error {
 	statusesMap, err := d.client.Sync(ctx)
 	d.handleADCExecutionErrors(statusesMap)
+	common.ReportTargetConflicts(d.updater, d.client.ConfigManager.List(), d.client.TargetConflicts())
 	return err
 }
 
