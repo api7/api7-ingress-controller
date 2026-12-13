@@ -105,7 +105,12 @@ func TestSyncSkipsGatewayProxyThatSharesATarget(t *testing.T) {
 	assert.Empty(t, pushed(), "a resource of the GatewayProxy that lost the target must not be pushed")
 
 	c.ConfigManager.DeleteConfig(firstKey)
+	_, conflicts := c.LastSyncTargetConflicts()
+	assert.Contains(t, conflicts, second.Name, "status follows the last full sync, not later changes")
+
 	_, err = c.Sync(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, []string{second.Name}, pushed(), "the next GatewayProxy takes the target over")
+	_, conflicts = c.LastSyncTargetConflicts()
+	assert.Empty(t, conflicts)
 }

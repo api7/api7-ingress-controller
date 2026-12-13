@@ -197,6 +197,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 
 	var resourceTypes []string
 	var labels map[string]string
+	var handsOverTargets bool
 	switch obj.(type) {
 	case *gatewayv1.HTTPRoute, *apiv2.ApisixRoute, *gatewayv1.GRPCRoute, *gatewayv1.TCPRoute, *gatewayv1.UDPRoute, *gatewayv1.TLSRoute:
 		resourceTypes = append(resourceTypes, adctypes.TypeService)
@@ -205,6 +206,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 		// Gateways sharing a GatewayProxy only own their own certificates.
 		resourceTypes = append(resourceTypes, adctypes.TypeSSL)
 		labels = label.GenLabel(obj)
+		handsOverTargets = d.client.HasTargetConflicts()
 	case *networkingv1.Ingress:
 		resourceTypes = append(resourceTypes, adctypes.TypeService, adctypes.TypeSSL)
 		labels = label.GenLabel(obj)
@@ -213,6 +215,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 		labels = label.GenLabel(obj)
 	case *networkingv1.IngressClass, *networkingv1beta1.IngressClass:
 		// delete all resources
+		handsOverTargets = d.client.HasTargetConflicts()
 	case *apiv2.ApisixGlobalRule:
 		resourceTypes = append(resourceTypes, adctypes.TypeGlobalRule)
 		labels = label.GenLabel(obj)
@@ -227,11 +230,15 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 	// and it is not possible to perform scheduled synchronization
 	// on deleted gateway level resources
 	if len(resourceTypes) == 0 {
-		return d.client.Delete(ctx, adcclient.Task{
+		err := d.client.Delete(ctx, adcclient.Task{
 			Key:    nnk,
 			Name:   nnk.String(),
 			Labels: labels,
 		})
+		if handsOverTargets {
+			d.syncNotify()
+		}
+		return err
 	}
 	delta, err := d.client.DeleteConfig(ctx, adcclient.Task{
 		Key:           nnk,
@@ -242,7 +249,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 	// Syncing pushes the whole store to every data plane. Objects this controller
 	// never configured delete nothing, and reconciles for them are frequent, so
 	// notify only when the store actually changed.
-	if len(delta.Deleted) > 0 {
+	if len(delta.Deleted) > 0 || handsOverTargets {
 		d.syncNotify()
 	}
 	return err
@@ -304,7 +311,8 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 func (d *apisixProvider) sync(ctx context.Context) error {
 	statusesMap, err := d.client.Sync(ctx)
 	d.handleADCExecutionErrors(statusesMap)
-	common.ReportTargetConflicts(d.updater, d.client.ConfigManager.List(), d.client.TargetConflicts())
+	configs, conflicts := d.client.LastSyncTargetConflicts()
+	common.ReportTargetConflicts(d.updater, configs, conflicts)
 	return err
 }
 
@@ -334,7 +342,11 @@ func (d *apisixProvider) updateConfigForGatewayProxy(tctx *provider.TranslateCon
 
 	nnk := utils.NamespacedNameKind(gp)
 	if config == nil {
+		handsOverTargets := d.client.HasTargetConflicts()
 		d.client.ConfigManager.DeleteConfig(nnk)
+		if handsOverTargets {
+			d.syncNotify()
+		}
 		return nil
 	}
 	referrers := tctx.GatewayProxyReferrers[utils.NamespacedName(gp)]

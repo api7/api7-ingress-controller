@@ -51,6 +51,11 @@ type Client struct {
 
 	defaultMode string
 
+	// lastSyncConfigs and lastSyncConflicts hold what the last full sync considered and
+	// skipped, guarded by syncMu.
+	lastSyncConfigs   map[types.NamespacedNameKind]adctypes.Config
+	lastSyncConflicts map[string]common.TargetConflict
+
 	// rebuiltMu guards rebuiltBaselines.
 	rebuiltMu sync.Mutex
 	// rebuiltBaselines holds the cacheKeys whose ADC baseline this leadership term has
@@ -317,6 +322,8 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 	c.log.Info("syncing all resources")
 
 	configs := c.ConfigManager.List()
+	conflicts := c.resolveTargetConflicts(configs)
+	c.lastSyncConfigs, c.lastSyncConflicts = configs, conflicts
 
 	if len(configs) == 0 {
 		c.log.Info("no GatewayProxy configs provided")
@@ -325,7 +332,6 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 
 	c.log.V(1).Info("syncing resources with multiple configs", "configs", configs)
 
-	conflicts := c.TargetConflicts()
 	failedMap := map[string]types.ADCExecutionErrors{}
 	var failedConfigs []string
 	for _, config := range configs {
@@ -438,9 +444,28 @@ func buildSyncArgs(filePath string, task Task, backend string) []string {
 // TargetConflicts returns, keyed by config name, the configs that must not be synced
 // because another config is already synced to one of their targets.
 func (c *Client) TargetConflicts() map[string]common.TargetConflict {
-	return common.ResolveTargetConflicts(c.ConfigManager.List(), func(key types.NamespacedNameKind) bool {
+	return c.resolveTargetConflicts(c.ConfigManager.List())
+}
+
+func (c *Client) resolveTargetConflicts(configs map[types.NamespacedNameKind]adctypes.Config) map[string]common.TargetConflict {
+	return common.ResolveTargetConflicts(configs, func(key types.NamespacedNameKind) bool {
 		return c.ConfigManager.HasResource(key, isGatewayProxyReferrer)
 	})
+}
+
+// LastSyncTargetConflicts returns the configs the last full sync considered and the ones
+// it skipped for a target conflict, so that status reflects what was actually synced.
+func (c *Client) LastSyncTargetConflicts() (map[types.NamespacedNameKind]adctypes.Config, map[string]common.TargetConflict) {
+	c.syncMu.RLock()
+	defer c.syncMu.RUnlock()
+	return c.lastSyncConfigs, c.lastSyncConflicts
+}
+
+// HasTargetConflicts reports whether any GatewayProxy is skipped for a target conflict.
+// Removing a GatewayProxy or one of its referrers can then hand a target to one whose
+// resources were never pushed, which only a full sync does.
+func (c *Client) HasTargetConflicts() bool {
+	return len(c.TargetConflicts()) > 0
 }
 
 // withoutTargetConflicts drops the configs that lose a target conflict. Every push goes

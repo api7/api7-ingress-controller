@@ -200,6 +200,7 @@ func (d *api7eeProvider) Delete(ctx context.Context, obj client.Object) error {
 
 	var resourceTypes []string
 	var labels map[string]string
+	var handsOverTargets bool
 	switch obj.(type) {
 	case *gatewayv1.HTTPRoute, *apiv2.ApisixRoute, *gatewayv1.GRPCRoute, *gatewayv1.TCPRoute, *gatewayv1.UDPRoute, *gatewayv1.TLSRoute:
 		resourceTypes = append(resourceTypes, "service")
@@ -216,6 +217,7 @@ func (d *api7eeProvider) Delete(ctx context.Context, obj client.Object) error {
 		labels = label.GenLabel(obj)
 	case *networkingv1.IngressClass, *networkingv1beta1.IngressClass:
 		// delete all resources
+		handsOverTargets = d.client.HasTargetConflicts()
 	case *apiv2.ApisixGlobalRule:
 		resourceTypes = append(resourceTypes, "global_rule")
 		labels = label.GenLabel(obj)
@@ -227,12 +229,16 @@ func (d *api7eeProvider) Delete(ctx context.Context, obj client.Object) error {
 		labels = label.GenLabel(obj)
 	}
 
-	if err := d.client.Delete(ctx, adcclient.Task{
+	err := d.client.Delete(ctx, adcclient.Task{
 		Key:           nnk,
 		Name:          nnk.String(),
 		Labels:        labels,
 		ResourceTypes: resourceTypes,
-	}); err != nil {
+	})
+	if handsOverTargets {
+		d.syncNotify()
+	}
+	if err != nil {
 		return err
 	}
 	if _, ok := obj.(*gatewayv1.Gateway); ok {
@@ -301,7 +307,8 @@ func (d *api7eeProvider) syncNotify() {
 func (d *api7eeProvider) sync(ctx context.Context) error {
 	statusesMap, err := d.client.Sync(ctx)
 	d.handleADCExecutionErrors(statusesMap)
-	common.ReportTargetConflicts(d.updater, d.client.ConfigManager.List(), d.client.TargetConflicts())
+	configs, conflicts := d.client.LastSyncTargetConflicts()
+	common.ReportTargetConflicts(d.updater, configs, conflicts)
 	return err
 }
 
@@ -324,7 +331,11 @@ func (d *api7eeProvider) updateConfigForGatewayProxy(tctx *provider.TranslateCon
 
 	nnk := utils.NamespacedNameKind(gp)
 	if config == nil {
+		handsOverTargets := d.client.HasTargetConflicts()
 		d.client.ConfigManager.DeleteConfig(nnk)
+		if handsOverTargets {
+			d.syncNotify()
+		}
 		return nil
 	}
 	referrers := tctx.GatewayProxyReferrers[utils.NamespacedName(gp)]
