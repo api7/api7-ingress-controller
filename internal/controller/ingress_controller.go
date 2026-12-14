@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -59,6 +60,8 @@ type IngressReconciler struct { //nolint:revive
 	Scheme *runtime.Scheme
 	Log    logr.Logger
 
+	record.EventRecorder
+
 	Provider     provider.Provider
 	genericEvent chan event.GenericEvent
 
@@ -72,6 +75,7 @@ type IngressReconciler struct { //nolint:revive
 // SetupWithManager sets up the controller with the Manager.
 func (r *IngressReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.genericEvent = make(chan event.GenericEvent, 100)
+	r.EventRecorder = mgr.GetEventRecorderFor("ingress-controller") //nolint:staticcheck
 
 	// Check and store EndpointSlice API support
 	supportsEndpointSlice, err := pkgutils.HasAPIResource(mgr, &discoveryv1.EndpointSlice{})
@@ -213,8 +217,14 @@ func (r *IngressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
-	// process plugin config annotation
-	if err := r.processPluginConfig(tctx, ingress); err != nil {
+	// Ingress has no status condition, so an Event names the bad annotation.
+	refErr := annotations.ValidateValues(ingress.Annotations)
+	if refErr != nil && r.EventRecorder != nil {
+		r.Event(ingress, corev1.EventTypeWarning, "InvalidAnnotation", refErr.Error()+"; every route of this Ingress returns HTTP 500")
+	}
+
+	// process plugin config annotation, which the translator ignores when refErr is set
+	if err := r.processPluginConfig(tctx, ingress); err != nil && refErr == nil {
 		r.Log.Error(err, "failed to process PluginConfig annotation", "ingress", ingress.Name)
 		// The referenced ApisixPluginConfig is gone, so the Ingress can no longer be
 		// translated. Retract what an earlier reconcile published: the store is what
