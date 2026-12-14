@@ -229,23 +229,27 @@ func (c *Client) applySync(ctx context.Context, args Task, delta StoreDelta) err
 	c.syncMu.RLock()
 	defer c.syncMu.RUnlock()
 
-	if len(delta.Deleted) > 0 {
+	_, conflicts := c.listTargetConflicts()
+	deleted := c.withoutTargetConflicts(delta.Deleted, conflicts)
+	applied := c.withoutTargetConflicts(delta.Applied, conflicts)
+
+	if len(deleted) > 0 {
 		if err := c.sync(ctx, Task{
 			Name:          args.Name,
 			Labels:        args.Labels,
 			ResourceTypes: args.ResourceTypes,
-			Configs:       delta.Deleted,
+			Configs:       deleted,
 		}); err != nil {
 			c.log.Error(err, "failed to sync deleted configs", "args", args, "delta", delta)
 		}
 	}
 
-	if len(delta.Applied) > 0 {
+	if len(applied) > 0 {
 		return c.sync(ctx, Task{
 			Name:          args.Name,
 			Labels:        args.Labels,
 			ResourceTypes: args.ResourceTypes,
-			Configs:       delta.Applied,
+			Configs:       applied,
 			Resources:     args.Resources,
 		})
 	}
@@ -321,8 +325,7 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 	defer c.syncMu.Unlock()
 	c.log.Info("syncing all resources")
 
-	configs := c.ConfigManager.List()
-	conflicts := c.resolveTargetConflicts(configs)
+	configs, conflicts := c.listTargetConflicts()
 	c.lastSyncConfigs, c.lastSyncConflicts = configs, conflicts
 
 	if len(configs) == 0 {
@@ -444,13 +447,15 @@ func buildSyncArgs(filePath string, task Task, backend string) []string {
 // TargetConflicts returns, keyed by config name, the configs that must not be synced
 // because another config is already synced to one of their targets.
 func (c *Client) TargetConflicts() map[string]common.TargetConflict {
-	return c.resolveTargetConflicts(c.ConfigManager.List())
+	_, conflicts := c.listTargetConflicts()
+	return conflicts
 }
 
-func (c *Client) resolveTargetConflicts(configs map[types.NamespacedNameKind]adctypes.Config) map[string]common.TargetConflict {
-	return common.ResolveTargetConflicts(configs, func(key types.NamespacedNameKind) bool {
-		return c.ConfigManager.HasResource(key, isGatewayProxyReferrer)
-	})
+// listTargetConflicts returns every config and its target conflicts, both from one
+// snapshot so that a sync pushes the configs the conflicts were resolved for.
+func (c *Client) listTargetConflicts() (map[types.NamespacedNameKind]adctypes.Config, map[string]common.TargetConflict) {
+	configs, inUse := c.ConfigManager.ListReferenced(isGatewayProxyReferrer)
+	return configs, common.ResolveTargetConflicts(configs, func(key types.NamespacedNameKind) bool { return inUse[key] })
 }
 
 // LastSyncTargetConflicts returns the configs the last full sync considered and the ones
@@ -468,12 +473,14 @@ func (c *Client) HasTargetConflicts() bool {
 	return len(c.TargetConflicts()) > 0
 }
 
-// withoutTargetConflicts drops the configs that lose a target conflict. Every push goes
-// through it: an incremental push of a losing config would be deleted by the holder's
-// next full sync, and an empty push after its last referrer is gone would delete what
-// the holder synced.
-func (c *Client) withoutTargetConflicts(configs map[types.NamespacedNameKind]adctypes.Config) map[types.NamespacedNameKind]adctypes.Config {
-	conflicts := c.TargetConflicts()
+// withoutTargetConflicts drops the configs that lose a target conflict from an incremental
+// push, as a full sync skips them: an incremental push of a losing config would be deleted
+// by the holder's next full sync, and an empty push after its last referrer is gone would
+// delete what the holder synced.
+func (c *Client) withoutTargetConflicts(
+	configs map[types.NamespacedNameKind]adctypes.Config,
+	conflicts map[string]common.TargetConflict,
+) map[types.NamespacedNameKind]adctypes.Config {
 	if len(conflicts) == 0 {
 		return configs
 	}
@@ -498,10 +505,6 @@ func (c *Client) sync(ctx context.Context, task Task) error {
 
 	if len(task.Configs) == 0 {
 		c.log.Info("no adc configs provided")
-		return nil
-	}
-	task.Configs = c.withoutTargetConflicts(task.Configs)
-	if len(task.Configs) == 0 {
 		return nil
 	}
 

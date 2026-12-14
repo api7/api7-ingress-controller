@@ -73,7 +73,7 @@ spec:
 			`jsonpath={.status.conditions[?(@.type=="DataPlaneAvailable")]['status','reason','message']}`)
 	}
 
-	It("syncs only the earliest GatewayProxy and hands the target over once it is deleted", func() {
+	DescribeTable("syncs only the earliest GatewayProxy and hands the target over once it is deleted", func(deleteIngressClass bool) {
 		conflictingClass := s.Namespace() + "-conflicting"
 
 		By("create the first GatewayProxy and a route through it")
@@ -106,8 +106,10 @@ spec:
 		Consistently(request).WithArguments("second").WithTimeout(5 * time.Second).ProbeEvery(time.Second).
 			Should(Equal(http.StatusNotFound))
 
-		By("delete the first GatewayProxy and its IngressClass")
-		Expect(s.DeleteResource("IngressClass", s.Namespace())).NotTo(HaveOccurred(), "deleting IngressClass")
+		By("delete the first GatewayProxy")
+		if deleteIngressClass {
+			Expect(s.DeleteResource("IngressClass", s.Namespace())).NotTo(HaveOccurred(), "deleting IngressClass")
+		}
 		Expect(s.DeleteResource("GatewayProxy", "apisix-proxy-config")).NotTo(HaveOccurred(), "deleting GatewayProxy")
 
 		By("the second GatewayProxy takes the target over")
@@ -119,5 +121,11 @@ spec:
 		s.RetryAssertion(dataPlaneAvailable).Should(BeEmpty())
 
 		Expect(s.DeleteResource("IngressClass", conflictingClass)).NotTo(HaveOccurred(), "deleting IngressClass")
-	})
+		if !deleteIngressClass {
+			Expect(s.DeleteResource("IngressClass", s.Namespace())).NotTo(HaveOccurred(), "deleting IngressClass")
+		}
+	},
+		Entry("with its IngressClass", true),
+		Entry("while its IngressClass still references it", false),
+	)
 })
