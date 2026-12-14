@@ -60,7 +60,7 @@ type apisixProvider struct {
 	translator *translator.Translator
 
 	updater         status.Updater
-	statusUpdateMap map[types.NamespacedNameKind][]string
+	statusUpdateMap map[string]map[types.NamespacedNameKind][]string
 
 	readier readiness.ReadinessManager
 
@@ -310,8 +310,8 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 
 func (d *apisixProvider) sync(ctx context.Context) error {
 	statusesMap, err := d.client.Sync(ctx)
-	d.handleADCExecutionErrors(statusesMap)
 	configs, conflicts := d.client.LastSyncTargetConflicts()
+	d.handleADCExecutionErrors(statusesMap, conflicts)
 	common.ReportTargetConflicts(d.updater, configs, conflicts)
 	return err
 }
@@ -323,8 +323,18 @@ func (d *apisixProvider) syncNotify() {
 	}
 }
 
-func (d *apisixProvider) handleADCExecutionErrors(statusesMap map[string]types.ADCExecutionErrors) {
+// handleADCExecutionErrors updates resource status from a full sync. The resources of a
+// config skipped for a target conflict were not synced, so their recorded errors are kept.
+func (d *apisixProvider) handleADCExecutionErrors(
+	statusesMap map[string]types.ADCExecutionErrors,
+	skipped map[string]common.TargetConflict,
+) {
 	statusUpdateMap := d.resolveADCExecutionErrors(statusesMap)
+	for configName := range skipped {
+		if failures := d.statusUpdateMap[configName]; failures != nil {
+			statusUpdateMap[configName] = failures
+		}
+	}
 	d.handleStatusUpdate(statusUpdateMap)
 	d.log.V(1).Info("handled ADC execution errors", "status_record", statusesMap, "status_update", statusUpdateMap)
 }

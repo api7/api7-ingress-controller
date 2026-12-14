@@ -29,19 +29,21 @@ import (
 	"github.com/apache/apisix-ingress-controller/internal/controller/label"
 	"github.com/apache/apisix-ingress-controller/internal/controller/status"
 	cutils "github.com/apache/apisix-ingress-controller/internal/controller/utils"
+	"github.com/apache/apisix-ingress-controller/internal/provider/common"
 	"github.com/apache/apisix-ingress-controller/internal/types"
 )
 
 // handleStatusUpdate updates resource conditions based on the latest sync results.
 //
-// It maintains a history of failed resources in d.statusUpdateMap.
+// It maintains a history of failed resources, per config name, in d.statusUpdateMap.
 //
 // For resources in the current failure map (statusUpdateMap), it marks them as failed.
 // For resources that exist only in the previous failure history (i.e. not in this sync's failures),
 // it marks them as accepted (success).
-func (d *api7eeProvider) handleStatusUpdate(statusUpdateMap map[types.NamespacedNameKind][]string) {
+func (d *api7eeProvider) handleStatusUpdate(statusUpdateMap map[string]map[types.NamespacedNameKind][]string) {
+	failing := common.MergeResourceFailures(statusUpdateMap)
 	// Mark all resources in the current failure set as failed.
-	for nnk, msgs := range statusUpdateMap {
+	for nnk, msgs := range failing {
 		d.updateStatus(nnk, cutils.NewConditionTypeAccepted(
 			apiv2.ConditionReasonSyncFailed,
 			false,
@@ -51,8 +53,8 @@ func (d *api7eeProvider) handleStatusUpdate(statusUpdateMap map[types.Namespaced
 	}
 
 	// Mark resources that exist only in the previous failure history as successful.
-	for nnk := range d.statusUpdateMap {
-		if _, ok := statusUpdateMap[nnk]; !ok {
+	for nnk := range common.MergeResourceFailures(d.statusUpdateMap) {
+		if _, ok := failing[nnk]; !ok {
 			d.updateStatus(nnk, cutils.NewConditionTypeAccepted(
 				apiv2.ConditionReasonAccepted,
 				true,
@@ -292,17 +294,21 @@ func (d *api7eeProvider) updateStatus(nnk types.NamespacedNameKind, condition me
 
 func (d *api7eeProvider) resolveADCExecutionErrors(
 	statusesMap map[string]types.ADCExecutionErrors,
-) map[types.NamespacedNameKind][]string {
-	statusUpdateMap := map[types.NamespacedNameKind][]string{}
+) map[string]map[types.NamespacedNameKind][]string {
+	statusUpdateMap := map[string]map[types.NamespacedNameKind][]string{}
 	for configName, execErrors := range statusesMap {
+		failures := map[types.NamespacedNameKind][]string{}
 		for _, execErr := range execErrors.Errors {
 			for _, failedStatus := range execErr.FailedErrors {
 				if len(failedStatus.FailedStatuses) == 0 {
-					d.handleEmptyFailedStatuses(configName, failedStatus, statusUpdateMap)
+					d.handleEmptyFailedStatuses(configName, failedStatus, failures)
 				} else {
-					d.handleDetailedFailedStatuses(configName, failedStatus, statusUpdateMap)
+					d.handleDetailedFailedStatuses(configName, failedStatus, failures)
 				}
 			}
+		}
+		if len(failures) > 0 {
+			statusUpdateMap[configName] = failures
 		}
 	}
 
