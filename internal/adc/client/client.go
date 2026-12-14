@@ -176,23 +176,30 @@ func (c *Client) applyStoreChanges(args Task, isDelete bool) (StoreDelta, error)
 
 	var delta StoreDelta
 
+	// The store is evicted by key, also for configs deleted since: the resources stored for
+	// a deleted GatewayProxy are kept until their owner is deleted or moves away from it.
+	// Only the configs that still exist go into delta, to be pushed.
+	evicted := c.ConfigManager.ConfigKeys(args.Key)
 	if isDelete {
 		delta.Deleted = c.ConfigManager.Get(args.Key)
 		c.ConfigManager.Delete(args.Key)
 	} else {
-		deleted := c.ConfigManager.Update(args.Key, args.Configs)
-		delta.Deleted = deleted
+		evicted = slices.DeleteFunc(evicted, func(key types.NamespacedNameKind) bool {
+			_, kept := args.Configs[key]
+			return kept
+		})
+		delta.Deleted = c.ConfigManager.Update(args.Key, args.Configs)
 		delta.Applied = args.Configs
 	}
 
-	for key, cfg := range delta.Deleted {
+	for _, key := range evicted {
 		resourceTypes := args.ResourceTypes
 		if args.Key.Kind == types.KindGateway {
 			resourceTypes = gatewayEvictionTypes(resourceTypes, c.ConfigManager.HasResource(key, isGatewayProxyReferrer))
 		}
-		if err := c.Store.Delete(cfg.Name, resourceTypes, args.Labels); err != nil {
-			c.log.Error(err, "store delete failed", "cfg", cfg, "args", args)
-			return StoreDelta{}, errors.Wrap(err, fmt.Sprintf("store delete failed for config %s", cfg.Name))
+		if err := c.Store.Delete(key.String(), resourceTypes, args.Labels); err != nil {
+			c.log.Error(err, "store delete failed", "config", key, "args", args)
+			return StoreDelta{}, errors.Wrap(err, fmt.Sprintf("store delete failed for config %s", key))
 		}
 	}
 
@@ -449,17 +456,13 @@ func buildSyncArgs(filePath string, task Task, backend string) []string {
 	return BuildADCExecuteArgs(filePath, labels, task.ResourceTypes)
 }
 
-// RemoveGatewayProxyConfig removes the config of a GatewayProxy. Once the GatewayProxy is
-// deleted, the resources stored for it go too: deleting a resource no longer finds the
-// config to remove it from, so it would be synced again by a GatewayProxy of the same
-// name. Resources reconcile again when such a GatewayProxy is created.
-func (c *Client) RemoveGatewayProxyConfig(key types.NamespacedNameKind, deleted bool) {
+// RemoveGatewayProxyConfig stops syncing a GatewayProxy. The resources stored for it stay:
+// they belong to the Gateways and IngressClasses that still reference it, and are evicted
+// by key when their owner is deleted or moves to another GatewayProxy.
+func (c *Client) RemoveGatewayProxyConfig(key types.NamespacedNameKind) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ConfigManager.DeleteConfig(key)
-	if deleted {
-		c.DeleteAll(key.String())
-	}
 }
 
 // currentResources returns the resources stored for config, unless the config was deleted

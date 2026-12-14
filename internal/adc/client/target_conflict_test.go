@@ -116,33 +116,63 @@ func TestSyncSkipsGatewayProxyThatSharesATarget(t *testing.T) {
 	assert.Empty(t, conflicts)
 }
 
-// TestRemovingADeletedGatewayProxyDropsItsResources covers recreating a deleted
-// GatewayProxy: a route deleted in between has no config left to be removed from, so the
-// resources kept for the deleted GatewayProxy would be synced again.
-func TestRemovingADeletedGatewayProxyDropsItsResources(t *testing.T) {
-	c, _ := newConflictTestClient(t)
+// TestDeletedGatewayProxyKeepsItsResources covers a GatewayProxy deleted while an
+// IngressClass still references it: the routes belong to the IngressClass, so they are kept
+// for a GatewayProxy recreated with the same name, and a route deleted or moved to another
+// GatewayProxy meanwhile is still removed from the deleted one.
+func TestDeletedGatewayProxyKeepsItsResources(t *testing.T) {
 	ctx := context.Background()
-
-	key, cfg := conflictTestConfig("recreated", time.Now())
-	route := types.NamespacedNameKind{Kind: types.KindHTTPRoute, Namespace: "default", Name: "removed"}
+	deletedKey, deletedConfig := conflictTestConfig("recreated", time.Now())
+	otherKey, otherConfig := conflictTestConfig("other", time.Now())
+	route := types.NamespacedNameKind{Kind: types.KindHTTPRoute, Namespace: "default", Name: "route"}
 	labels := map[string]string{label.LabelKind: route.Kind, label.LabelNamespace: route.Namespace, label.LabelName: route.Name}
-	service := adctypes.NewDefaultService()
-	service.Name, service.ID, service.Labels = route.Name, route.Name, labels
-	require.NoError(t, c.Update(ctx, Task{
-		Key:           route,
-		Configs:       map[types.NamespacedNameKind]adctypes.Config{key: cfg},
-		Labels:        labels,
-		ResourceTypes: []string{adctypes.TypeService},
-		Resources:     &adctypes.Resources{Services: []*adctypes.Service{service}},
-	}))
+	apply := func(c *Client, key types.NamespacedNameKind, cfg adctypes.Config) {
+		service := adctypes.NewDefaultService()
+		service.Name, service.ID, service.Labels = route.Name, route.Name, labels
+		require.NoError(t, c.Update(ctx, Task{
+			Key:           route,
+			Configs:       map[types.NamespacedNameKind]adctypes.Config{key: cfg},
+			Labels:        labels,
+			ResourceTypes: []string{adctypes.TypeService},
+			Resources:     &adctypes.Resources{Services: []*adctypes.Service{service}},
+		}))
+	}
+	servicesOf := func(c *Client, cfg adctypes.Config) int {
+		resources, err := c.GetResources(cfg.Name)
+		require.NoError(t, err)
+		return len(resources.Services)
+	}
 
-	c.RemoveGatewayProxyConfig(key, true)
-	require.NoError(t, c.Delete(ctx, Task{Key: route, Labels: labels, ResourceTypes: []string{adctypes.TypeService}}))
-	c.ConfigManager.UpdateConfig(key, cfg)
+	for _, tc := range []struct {
+		name                   string
+		meanwhile              func(c *Client)
+		wantDeleted, wantOther int
+	}{
+		{name: "the route is kept", meanwhile: func(*Client) {}, wantDeleted: 1},
+		{
+			name: "the route is deleted",
+			meanwhile: func(c *Client) {
+				require.NoError(t, c.Delete(ctx, Task{Key: route, Labels: labels, ResourceTypes: []string{adctypes.TypeService}}))
+			},
+		},
+		{
+			name:      "the route moves to another GatewayProxy",
+			meanwhile: func(c *Client) { apply(c, otherKey, otherConfig) },
+			wantOther: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newConflictTestClient(t)
+			apply(c, deletedKey, deletedConfig)
 
-	resources, err := c.GetResources(cfg.Name)
-	require.NoError(t, err)
-	assert.Empty(t, resources.Services)
+			c.RemoveGatewayProxyConfig(deletedKey)
+			tc.meanwhile(c)
+			c.ConfigManager.UpdateConfig(deletedKey, deletedConfig)
+
+			assert.Equal(t, tc.wantDeleted, servicesOf(c, deletedConfig))
+			assert.Equal(t, tc.wantOther, servicesOf(c, otherConfig))
+		})
+	}
 }
 
 // TestPushOfAGoneConfigKeepsOffAHeldTarget covers deleting a referrer of a GatewayProxy
@@ -188,7 +218,7 @@ func TestSyncSkipsAGatewayProxyDeletedMeanwhile(t *testing.T) {
 			// Delete the other GatewayProxy while this one is being pushed.
 			for name, key := range keys {
 				if name != req.Task.Opts.CacheKey {
-					c.RemoveGatewayProxyConfig(key, true)
+					c.RemoveGatewayProxyConfig(key)
 				}
 			}
 		}

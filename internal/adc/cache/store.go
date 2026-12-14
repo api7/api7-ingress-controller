@@ -210,13 +210,6 @@ func (s *Store) Delete(name string, resourceTypes []string, Labels map[string]st
 	return nil
 }
 
-// DeleteAll drops every resource stored for the config name.
-func (s *Store) DeleteAll(name string) {
-	s.Lock()
-	defer s.Unlock()
-	delete(s.cacheMap, name)
-}
-
 func (s *Store) GetResources(name string) (*adctypes.Resources, error) {
 	s.Lock()
 	defer s.Unlock()

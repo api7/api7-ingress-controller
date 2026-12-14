@@ -199,7 +199,7 @@ func (d *api7eeProvider) Delete(ctx context.Context, obj client.Object) error {
 	d.log.V(1).Info("deleting object", "object", nnk)
 
 	if _, ok := obj.(*v1alpha1.GatewayProxy); ok {
-		d.removeGatewayProxyConfig(nnk, true)
+		d.removeGatewayProxyConfig(nnk)
 		return nil
 	}
 
@@ -349,9 +349,9 @@ func (d *api7eeProvider) NeedLeaderElection() bool {
 }
 
 // updateConfigForGatewayProxy update config for all referrers of the GatewayProxy
-func (d *api7eeProvider) removeGatewayProxyConfig(nnk types.NamespacedNameKind, deleted bool) {
+func (d *api7eeProvider) removeGatewayProxyConfig(nnk types.NamespacedNameKind) {
 	handsOverTargets := d.client.HasTargetConflicts()
-	d.client.RemoveGatewayProxyConfig(nnk, deleted)
+	d.client.RemoveGatewayProxyConfig(nnk)
 	if handsOverTargets {
 		d.syncNotify()
 	}
@@ -365,7 +365,7 @@ func (d *api7eeProvider) updateConfigForGatewayProxy(tctx *provider.TranslateCon
 
 	nnk := utils.NamespacedNameKind(gp)
 	if config == nil {
-		d.removeGatewayProxyConfig(nnk, false)
+		d.removeGatewayProxyConfig(nnk)
 		return nil
 	}
 	referrers := tctx.GatewayProxyReferrers[utils.NamespacedName(gp)]
