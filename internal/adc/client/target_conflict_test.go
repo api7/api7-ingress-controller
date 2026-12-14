@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
+	"github.com/apache/apisix-ingress-controller/internal/controller/label"
 	"github.com/apache/apisix-ingress-controller/internal/types"
 )
 
@@ -113,4 +114,56 @@ func TestSyncSkipsGatewayProxyThatSharesATarget(t *testing.T) {
 	assert.Equal(t, []string{second.Name}, pushed(), "the next GatewayProxy takes the target over")
 	_, conflicts = c.LastSyncTargetConflicts()
 	assert.Empty(t, conflicts)
+}
+
+// TestRemovingADeletedGatewayProxyDropsItsResources covers recreating a deleted
+// GatewayProxy: a route deleted in between has no config left to be removed from, so the
+// resources kept for the deleted GatewayProxy would be synced again.
+func TestRemovingADeletedGatewayProxyDropsItsResources(t *testing.T) {
+	c, _ := newConflictTestClient(t)
+	ctx := context.Background()
+
+	key, cfg := conflictTestConfig("recreated", time.Now())
+	route := types.NamespacedNameKind{Kind: types.KindHTTPRoute, Namespace: "default", Name: "removed"}
+	labels := map[string]string{label.LabelKind: route.Kind, label.LabelNamespace: route.Namespace, label.LabelName: route.Name}
+	service := adctypes.NewDefaultService()
+	service.Name, service.ID, service.Labels = route.Name, route.Name, labels
+	require.NoError(t, c.Update(ctx, Task{
+		Key:           route,
+		Configs:       map[types.NamespacedNameKind]adctypes.Config{key: cfg},
+		Labels:        labels,
+		ResourceTypes: []string{adctypes.TypeService},
+		Resources:     &adctypes.Resources{Services: []*adctypes.Service{service}},
+	}))
+
+	c.RemoveGatewayProxyConfig(key, true)
+	require.NoError(t, c.Delete(ctx, Task{Key: route, Labels: labels, ResourceTypes: []string{adctypes.TypeService}}))
+	c.ConfigManager.UpdateConfig(key, cfg)
+
+	resources, err := c.GetResources(cfg.Name)
+	require.NoError(t, err)
+	assert.Empty(t, resources.Services)
+}
+
+// TestPushOfAGoneConfigKeepsOffAHeldTarget covers deleting a referrer of a GatewayProxy
+// skipped for a target conflict while the GatewayProxy itself is being deleted: its config
+// is gone by the time it is pushed, and must still not push to the target another
+// GatewayProxy holds.
+func TestPushOfAGoneConfigKeepsOffAHeldTarget(t *testing.T) {
+	c, pushed := newConflictTestClient(t)
+	ctx := context.Background()
+
+	now := time.Now()
+	secondKey, second := conflictTestConfig("second", now.Add(time.Second))
+	delta := StoreDelta{Deleted: map[types.NamespacedNameKind]adctypes.Config{secondKey: second}}
+	require.NoError(t, c.applySync(ctx, Task{Name: "ingress-class"}, delta))
+	assert.Equal(t, []string{second.Name}, pushed(), "a config that shares no target cleans up its target")
+
+	firstKey, first := conflictTestConfig("first", now)
+	require.NoError(t, c.UpdateConfig(ctx, Task{
+		Key:     types.NamespacedNameKind{Kind: types.KindGateway, Namespace: "default", Name: "first"},
+		Configs: map[types.NamespacedNameKind]adctypes.Config{firstKey: first},
+	}))
+	require.NoError(t, c.applySync(ctx, Task{Name: "ingress-class"}, delta))
+	assert.Empty(t, pushed())
 }

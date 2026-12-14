@@ -19,12 +19,16 @@ package api7ee
 
 import (
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
 	apiv2 "github.com/apache/apisix-ingress-controller/api/v2"
+	adcclient "github.com/apache/apisix-ingress-controller/internal/adc/client"
 	"github.com/apache/apisix-ingress-controller/internal/controller/status"
 	"github.com/apache/apisix-ingress-controller/internal/provider/common"
 	"github.com/apache/apisix-ingress-controller/internal/types"
@@ -47,26 +51,39 @@ func (r *routeStatusRecorder) Update(u status.Update) {
 }
 
 // The resources of a GatewayProxy skipped for a target conflict are not synced, so a sync
-// error recorded for them must not be cleared.
+// error recorded for them must not be cleared, unless the resource has moved to another
+// GatewayProxy since.
 func TestSyncKeepsResourceFailuresOfASkippedGatewayProxy(t *testing.T) {
-	const first, second, syncFailure = "GatewayProxy/default/first", "GatewayProxy/default/second", "unknown plugin"
+	const syncFailure = "unknown plugin"
+	first := types.NamespacedNameKind{Namespace: "proxies", Name: "first", Kind: types.KindGatewayProxy}
+	second := types.NamespacedNameKind{Namespace: "proxies", Name: "second", Kind: types.KindGatewayProxy}
 	firstRoute := types.NamespacedNameKind{Namespace: "routes", Name: "first-route", Kind: types.KindApisixRoute}
 	secondRoute := types.NamespacedNameKind{Namespace: "routes", Name: "second-route", Kind: types.KindApisixRoute}
+	// movedRoute failed through the second GatewayProxy and was then moved to the first.
+	movedRoute := types.NamespacedNameKind{Namespace: "routes", Name: "moved-route", Kind: types.KindApisixRoute}
+
+	adc, err := adcclient.New(logr.Discard(), "api7ee", time.Second)
+	require.NoError(t, err)
+	firstConfig := map[types.NamespacedNameKind]adctypes.Config{first: {Name: first.String()}}
+	adc.ConfigManager.Update(firstRoute, firstConfig)
+	adc.ConfigManager.Update(movedRoute, firstConfig)
+	adc.ConfigManager.Update(secondRoute, map[types.NamespacedNameKind]adctypes.Config{second: {Name: second.String()}})
 
 	recorder := &routeStatusRecorder{accepted: map[string]bool{}}
 	d := &api7eeProvider{
+		client:  adc,
 		log:     logr.Discard(),
 		updater: recorder,
 		statusUpdateMap: map[string]map[types.NamespacedNameKind][]string{
-			first:  {firstRoute: {syncFailure}},
-			second: {secondRoute: {syncFailure}},
+			first.String():  {firstRoute: {syncFailure}},
+			second.String(): {secondRoute: {syncFailure}, movedRoute: {syncFailure}},
 		},
 	}
 
-	d.handleADCExecutionErrors(nil, map[string]common.TargetConflict{second: {Holder: "default/first"}})
+	d.handleADCExecutionErrors(nil, map[string]common.TargetConflict{second.String(): {Holder: "proxies/first"}})
 
-	assert.Equal(t, map[string]bool{firstRoute.Name: true, secondRoute.Name: false}, recorder.accepted)
+	assert.Equal(t, map[string]bool{firstRoute.Name: true, secondRoute.Name: false, movedRoute.Name: true}, recorder.accepted)
 	assert.Equal(t, map[string]map[types.NamespacedNameKind][]string{
-		second: {secondRoute: {syncFailure}},
+		second.String(): {secondRoute: {syncFailure}},
 	}, d.statusUpdateMap)
 }

@@ -83,6 +83,10 @@ func TestTargetHandoverTriggersAFullSync(t *testing.T) {
 		return d
 	}
 
+	holder := &v1alpha1.GatewayProxy{
+		TypeMeta:   metav1.TypeMeta{Kind: types.KindGatewayProxy, APIVersion: v1alpha1.GroupVersion.String()},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "first"},
+	}
 	for _, tc := range []struct {
 		name   string
 		remove func(d *api7eeProvider) error
@@ -92,12 +96,13 @@ func TestTargetHandoverTriggersAFullSync(t *testing.T) {
 			remove: func(d *api7eeProvider) error { return d.Delete(ctx, ingressClass("first")) },
 		},
 		{
-			name: "the holder is deleted",
+			name:   "the holder is deleted",
+			remove: func(d *api7eeProvider) error { return d.Delete(ctx, holder) },
+		},
+		{
+			name: "the holder no longer has a control plane",
 			remove: func(d *api7eeProvider) error {
-				return d.Update(ctx, provider.NewDefaultTranslateContext(ctx), &v1alpha1.GatewayProxy{
-					TypeMeta:   metav1.TypeMeta{Kind: types.KindGatewayProxy, APIVersion: v1alpha1.GroupVersion.String()},
-					ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "first"},
-				})
+				return d.Update(ctx, provider.NewDefaultTranslateContext(ctx), holder)
 			},
 		},
 	} {

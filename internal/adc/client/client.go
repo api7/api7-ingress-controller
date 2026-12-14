@@ -229,7 +229,7 @@ func (c *Client) applySync(ctx context.Context, args Task, delta StoreDelta) err
 	c.syncMu.RLock()
 	defer c.syncMu.RUnlock()
 
-	_, conflicts := c.listTargetConflicts()
+	conflicts := c.pushTargetConflicts(delta)
 	deleted := c.withoutTargetConflicts(delta.Deleted, conflicts)
 	applied := c.withoutTargetConflicts(delta.Applied, conflicts)
 
@@ -444,6 +444,19 @@ func buildSyncArgs(filePath string, task Task, backend string) []string {
 	return BuildADCExecuteArgs(filePath, labels, task.ResourceTypes)
 }
 
+// RemoveGatewayProxyConfig removes the config of a GatewayProxy. Once the GatewayProxy is
+// deleted, the resources stored for it go too: deleting a resource no longer finds the
+// config to remove it from, so it would be synced again by a GatewayProxy of the same
+// name. Resources reconcile again when such a GatewayProxy is created.
+func (c *Client) RemoveGatewayProxyConfig(key types.NamespacedNameKind, deleted bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ConfigManager.DeleteConfig(key)
+	if deleted {
+		c.DeleteAll(key.String())
+	}
+}
+
 // TargetConflicts returns, keyed by config name, the configs that must not be synced
 // because another config is already synced to one of their targets.
 func (c *Client) TargetConflicts() map[string]common.TargetConflict {
@@ -456,6 +469,19 @@ func (c *Client) TargetConflicts() map[string]common.TargetConflict {
 func (c *Client) listTargetConflicts() (map[types.NamespacedNameKind]adctypes.Config, map[string]common.TargetConflict) {
 	configs, inUse := c.ConfigManager.ListReferenced(isGatewayProxyReferrer)
 	return configs, common.ResolveTargetConflicts(configs, func(key types.NamespacedNameKind) bool { return inUse[key] })
+}
+
+// pushTargetConflicts resolves target conflicts for an incremental push. A config in delta
+// can be gone by now, e.g. as its GatewayProxy was deleted meanwhile, and must still not
+// push to a target another config holds.
+func (c *Client) pushTargetConflicts(delta StoreDelta) map[string]common.TargetConflict {
+	configs, inUse := c.ConfigManager.ListReferenced(isGatewayProxyReferrer)
+	for _, pushed := range []map[types.NamespacedNameKind]adctypes.Config{delta.Deleted, delta.Applied} {
+		for key, cfg := range pushed {
+			configs[key] = cfg
+		}
+	}
+	return common.ResolveTargetConflicts(configs, func(key types.NamespacedNameKind) bool { return inUse[key] })
 }
 
 // LastSyncTargetConflicts returns the configs the last full sync considered and the ones

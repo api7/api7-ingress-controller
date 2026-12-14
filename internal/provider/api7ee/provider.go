@@ -198,6 +198,11 @@ func (d *api7eeProvider) Delete(ctx context.Context, obj client.Object) error {
 	nnk := utils.NamespacedNameKind(obj)
 	d.log.V(1).Info("deleting object", "object", nnk)
 
+	if _, ok := obj.(*v1alpha1.GatewayProxy); ok {
+		d.removeGatewayProxyConfig(nnk, true)
+		return nil
+	}
+
 	var resourceTypes []string
 	var labels map[string]string
 	var handsOverTargets bool
@@ -320,8 +325,19 @@ func (d *api7eeProvider) handleADCExecutionErrors(
 ) {
 	statusUpdateMap := d.resolveADCExecutionErrors(statusesMap)
 	for configName := range skipped {
-		if failures := d.statusUpdateMap[configName]; failures != nil {
-			statusUpdateMap[configName] = failures
+		var key types.NamespacedNameKind
+		if err := key.FromString(configName); err != nil {
+			continue
+		}
+		for resourceKey, msgs := range d.statusUpdateMap[configName] {
+			// A resource moved to another config is no longer this config's to report.
+			if _, owned := d.client.ConfigManager.Get(resourceKey)[key]; !owned {
+				continue
+			}
+			if statusUpdateMap[configName] == nil {
+				statusUpdateMap[configName] = map[types.NamespacedNameKind][]string{}
+			}
+			statusUpdateMap[configName][resourceKey] = msgs
 		}
 	}
 	d.handleStatusUpdate(statusUpdateMap)
@@ -333,6 +349,14 @@ func (d *api7eeProvider) NeedLeaderElection() bool {
 }
 
 // updateConfigForGatewayProxy update config for all referrers of the GatewayProxy
+func (d *api7eeProvider) removeGatewayProxyConfig(nnk types.NamespacedNameKind, deleted bool) {
+	handsOverTargets := d.client.HasTargetConflicts()
+	d.client.RemoveGatewayProxyConfig(nnk, deleted)
+	if handsOverTargets {
+		d.syncNotify()
+	}
+}
+
 func (d *api7eeProvider) updateConfigForGatewayProxy(tctx *provider.TranslateContext, gp *v1alpha1.GatewayProxy) error {
 	config, err := d.translator.TranslateGatewayProxyToConfig(tctx, gp, d.DefaultResolveEndpoints)
 	if err != nil {
@@ -341,11 +365,7 @@ func (d *api7eeProvider) updateConfigForGatewayProxy(tctx *provider.TranslateCon
 
 	nnk := utils.NamespacedNameKind(gp)
 	if config == nil {
-		handsOverTargets := d.client.HasTargetConflicts()
-		d.client.ConfigManager.DeleteConfig(nnk)
-		if handsOverTargets {
-			d.syncNotify()
-		}
+		d.removeGatewayProxyConfig(nnk, false)
 		return nil
 	}
 	referrers := tctx.GatewayProxyReferrers[utils.NamespacedName(gp)]
