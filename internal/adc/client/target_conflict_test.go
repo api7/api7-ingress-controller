@@ -167,3 +167,56 @@ func TestPushOfAGoneConfigKeepsOffAHeldTarget(t *testing.T) {
 	require.NoError(t, c.applySync(ctx, Task{Name: "ingress-class"}, delta))
 	assert.Empty(t, pushed())
 }
+
+// TestSyncSkipsAGatewayProxyDeletedMeanwhile covers deleting a GatewayProxy while a full
+// sync pushes another one: its resources are dropped with it, and pushing what is left to
+// the target the sync took from its snapshot would wipe that target.
+func TestSyncSkipsAGatewayProxyDeletedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	keys := map[string]types.NamespacedNameKind{}
+	var c *Client
+	var mu sync.Mutex
+	var pushed []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ADCServerRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		mu.Lock()
+		pushed = append(pushed, req.Task.Opts.CacheKey)
+		first := len(pushed) == 1
+		mu.Unlock()
+		if first {
+			// Delete the other GatewayProxy while this one is being pushed.
+			for name, key := range keys {
+				if name != req.Task.Opts.CacheKey {
+					c.RemoveGatewayProxyConfig(key, true)
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(adctypes.SyncResult{Status: adctypes.StatusSuccess})
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("ADC_SERVER_URL", server.URL)
+	var err error
+	c, err = New(logr.Discard(), "api7ee", time.Second)
+	require.NoError(t, err)
+
+	for _, name := range []string{"a", "b"} {
+		key, cfg := conflictTestConfig(name, time.Now())
+		cfg.Targets = []string{"Service default/" + name + ":7900"}
+		keys[cfg.Name] = key
+		route := types.NamespacedNameKind{Kind: types.KindHTTPRoute, Namespace: "default", Name: name}
+		labels := map[string]string{label.LabelKind: route.Kind, label.LabelNamespace: route.Namespace, label.LabelName: route.Name}
+		service := adctypes.NewDefaultService()
+		service.Name, service.ID, service.Labels = name, name, labels
+		require.NoError(t, c.UpdateConfig(ctx, Task{
+			Key:     types.NamespacedNameKind{Kind: types.KindGateway, Namespace: "default", Name: name},
+			Configs: map[types.NamespacedNameKind]adctypes.Config{key: cfg},
+		}))
+		require.NoError(t, c.Insert(cfg.Name, []string{adctypes.TypeService},
+			&adctypes.Resources{Services: []*adctypes.Service{service}}, labels))
+	}
+
+	_, err = c.Sync(ctx)
+	require.NoError(t, err)
+	assert.Len(t, pushed, 1, "the GatewayProxy deleted during the sync must not be pushed")
+}

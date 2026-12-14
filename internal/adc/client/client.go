@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -337,14 +338,18 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 
 	failedMap := map[string]types.ADCExecutionErrors{}
 	var failedConfigs []string
-	for _, config := range configs {
+	for key, config := range configs {
 		name := config.Name
 		if conflict, ok := conflicts[name]; ok {
 			c.log.Info("skipping GatewayProxy that shares a target with another GatewayProxy",
 				"config", name, "holder", conflict.Holder, "targets", conflict.Targets)
 			continue
 		}
-		resources, err := c.GetResources(name)
+		resources, current, err := c.currentResources(key, config)
+		if !current {
+			c.log.V(1).Info("skipping GatewayProxy changed since the sync started", "config", name)
+			continue
+		}
 		if err != nil {
 			c.log.Error(err, "failed to get resources from store", "name", name)
 			failedConfigs = append(failedConfigs, name)
@@ -455,6 +460,20 @@ func (c *Client) RemoveGatewayProxyConfig(key types.NamespacedNameKind, deleted 
 	if deleted {
 		c.DeleteAll(key.String())
 	}
+}
+
+// currentResources returns the resources stored for config, unless the config was deleted
+// or changed since the sync took its snapshot. A deleted GatewayProxy has its resources
+// dropped, and pushing none to its old target would wipe it; a changed one is pushed by
+// the next sync.
+func (c *Client) currentResources(key types.NamespacedNameKind, config adctypes.Config) (*adctypes.Resources, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stored, ok := c.ConfigManager.GetConfig(key); !ok || !reflect.DeepEqual(stored, config) {
+		return nil, false, nil
+	}
+	resources, err := c.GetResources(config.Name)
+	return resources, true, err
 }
 
 // TargetConflicts returns, keyed by config name, the configs that must not be synced
