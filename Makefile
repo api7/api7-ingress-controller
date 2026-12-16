@@ -218,7 +218,7 @@ endef
 
 .PHONY: kind-load-images
 kind-load-images: pull-infra-images kind-load-ingress-image kind-load-adc-image
-	$(call kind-load-image,ghcr.io/api7/api7-ee-3-gateway:dev)
+	$(call kind-load-image,ghcr.io/api7/api-gateway:dev)
 	$(call kind-load-image,ghcr.io/api7/api7-ee-dp-manager:$(DASHBOARD_VERSION))
 	$(call kind-load-image,ghcr.io/api7/api7-ee-3-integrated:$(DASHBOARD_VERSION))
 	$(call kind-load-image,kennethreitz/httpbin:latest)
@@ -228,7 +228,7 @@ kind-load-images: pull-infra-images kind-load-ingress-image kind-load-adc-image
 
 .PHONY: kind-load-gateway-image
 kind-load-gateway-image:
-	$(call kind-load-image,ghcr.io/api7/api7-ee-3-gateway:dev)
+	$(call kind-load-image,ghcr.io/api7/api-gateway:dev)
 
 .PHONY: kind-load-dashboard-images
 kind-load-dashboard-images:
@@ -246,7 +246,7 @@ kind-load-adc-image:
 
 .PHONY: pull-infra-images
 pull-infra-images:
-	@docker pull ghcr.io/api7/api7-ee-3-gateway:dev
+	@docker pull ghcr.io/api7/api-gateway:dev
 	@docker pull ghcr.io/api7/api7-ee-dp-manager:$(DASHBOARD_VERSION)
 	@docker pull ghcr.io/api7/api7-ee-3-integrated:$(DASHBOARD_VERSION)
 	@docker pull kennethreitz/httpbin:latest
