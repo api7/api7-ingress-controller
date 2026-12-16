@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
+	"github.com/apache/apisix-ingress-controller/internal/provider/common"
 	"github.com/apache/apisix-ingress-controller/internal/types"
 )
 
@@ -142,6 +143,7 @@ func (f *fakeExecutor) Validate(context.Context, adctypes.Config, []string) erro
 func newTestClient(exec ADCExecutor) *Client {
 	return &Client{
 		executor:         exec,
+		ConfigManager:    common.NewConfigManager[types.NamespacedNameKind, adctypes.Config](),
 		rebuiltBaselines: make(map[string]struct{}),
 		log:              logr.Discard(),
 	}

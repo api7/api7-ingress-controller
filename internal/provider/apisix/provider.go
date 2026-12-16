@@ -60,7 +60,7 @@ type apisixProvider struct {
 	translator *translator.Translator
 
 	updater         status.Updater
-	statusUpdateMap map[types.NamespacedNameKind][]string
+	statusUpdateMap map[string]map[types.NamespacedNameKind][]string
 
 	readier readiness.ReadinessManager
 
@@ -195,8 +195,14 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 	nnk := utils.NamespacedNameKind(obj)
 	d.log.V(1).Info("deleting object", "object", nnk)
 
+	if _, ok := obj.(*v1alpha1.GatewayProxy); ok {
+		d.removeGatewayProxyConfig(nnk)
+		return nil
+	}
+
 	var resourceTypes []string
 	var labels map[string]string
+	var handsOverTargets bool
 	switch obj.(type) {
 	case *gatewayv1.HTTPRoute, *apiv2.ApisixRoute, *gatewayv1.GRPCRoute, *gatewayv1.TCPRoute, *gatewayv1.UDPRoute, *gatewayv1.TLSRoute:
 		resourceTypes = append(resourceTypes, adctypes.TypeService)
@@ -205,6 +211,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 		// Gateways sharing a GatewayProxy only own their own certificates.
 		resourceTypes = append(resourceTypes, adctypes.TypeSSL)
 		labels = label.GenLabel(obj)
+		handsOverTargets = d.client.HasTargetConflicts()
 	case *networkingv1.Ingress:
 		resourceTypes = append(resourceTypes, adctypes.TypeService, adctypes.TypeSSL)
 		labels = label.GenLabel(obj)
@@ -213,6 +220,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 		labels = label.GenLabel(obj)
 	case *networkingv1.IngressClass, *networkingv1beta1.IngressClass:
 		// delete all resources
+		handsOverTargets = d.client.HasTargetConflicts()
 	case *apiv2.ApisixGlobalRule:
 		resourceTypes = append(resourceTypes, adctypes.TypeGlobalRule)
 		labels = label.GenLabel(obj)
@@ -227,11 +235,15 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 	// and it is not possible to perform scheduled synchronization
 	// on deleted gateway level resources
 	if len(resourceTypes) == 0 {
-		return d.client.Delete(ctx, adcclient.Task{
+		err := d.client.Delete(ctx, adcclient.Task{
 			Key:    nnk,
 			Name:   nnk.String(),
 			Labels: labels,
 		})
+		if handsOverTargets {
+			d.syncNotify()
+		}
+		return err
 	}
 	delta, err := d.client.DeleteConfig(ctx, adcclient.Task{
 		Key:           nnk,
@@ -242,7 +254,7 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 	// Syncing pushes the whole store to every data plane. Objects this controller
 	// never configured delete nothing, and reconciles for them are frequent, so
 	// notify only when the store actually changed.
-	if len(delta.Deleted) > 0 {
+	if len(delta.Deleted) > 0 || handsOverTargets {
 		d.syncNotify()
 	}
 	return err
@@ -303,7 +315,9 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 
 func (d *apisixProvider) sync(ctx context.Context) error {
 	statusesMap, err := d.client.Sync(ctx)
-	d.handleADCExecutionErrors(statusesMap)
+	configs, conflicts := d.client.LastSyncTargetConflicts()
+	d.handleADCExecutionErrors(statusesMap, conflicts)
+	common.ReportTargetConflicts(d.updater, configs, conflicts)
 	return err
 }
 
@@ -314,8 +328,29 @@ func (d *apisixProvider) syncNotify() {
 	}
 }
 
-func (d *apisixProvider) handleADCExecutionErrors(statusesMap map[string]types.ADCExecutionErrors) {
+// handleADCExecutionErrors updates resource status from a full sync. The resources of a
+// config skipped for a target conflict were not synced, so their recorded errors are kept.
+func (d *apisixProvider) handleADCExecutionErrors(
+	statusesMap map[string]types.ADCExecutionErrors,
+	skipped map[string]common.TargetConflict,
+) {
 	statusUpdateMap := d.resolveADCExecutionErrors(statusesMap)
+	for configName := range skipped {
+		var key types.NamespacedNameKind
+		if err := key.FromString(configName); err != nil {
+			continue
+		}
+		for resourceKey, msgs := range d.statusUpdateMap[configName] {
+			// A resource moved to another config is no longer this config's to report.
+			if _, owned := d.client.ConfigManager.Get(resourceKey)[key]; !owned {
+				continue
+			}
+			if statusUpdateMap[configName] == nil {
+				statusUpdateMap[configName] = map[types.NamespacedNameKind][]string{}
+			}
+			statusUpdateMap[configName][resourceKey] = msgs
+		}
+	}
 	d.handleStatusUpdate(statusUpdateMap)
 	d.log.V(1).Info("handled ADC execution errors", "status_record", statusesMap, "status_update", statusUpdateMap)
 }
@@ -325,6 +360,14 @@ func (d *apisixProvider) NeedLeaderElection() bool {
 }
 
 // updateConfigForGatewayProxy update config for all referrers of the GatewayProxy
+func (d *apisixProvider) removeGatewayProxyConfig(nnk types.NamespacedNameKind) {
+	handsOverTargets := d.client.HasTargetConflicts()
+	d.client.RemoveGatewayProxyConfig(nnk)
+	if handsOverTargets {
+		d.syncNotify()
+	}
+}
+
 func (d *apisixProvider) updateConfigForGatewayProxy(tctx *provider.TranslateContext, gp *v1alpha1.GatewayProxy) error {
 	config, err := d.translator.TranslateGatewayProxyToConfig(tctx, gp, d.DefaultResolveEndpoints)
 	if err != nil {
@@ -333,7 +376,7 @@ func (d *apisixProvider) updateConfigForGatewayProxy(tctx *provider.TranslateCon
 
 	nnk := utils.NamespacedNameKind(gp)
 	if config == nil {
-		d.client.ConfigManager.DeleteConfig(nnk)
+		d.removeGatewayProxyConfig(nnk)
 		return nil
 	}
 	referrers := tctx.GatewayProxyReferrers[utils.NamespacedName(gp)]
