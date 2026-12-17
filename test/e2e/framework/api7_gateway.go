@@ -116,7 +116,7 @@ func (f *Framework) DeployGateway(opts *API7DeployOptions) *corev1.Service {
 			return len(svc.Status.LoadBalancer.Ingress) > 0
 		}
 		return true
-	}, "20s", "4s").Should(BeTrue(), "waiting for LoadBalancer IP")
+	}, "2m", "2s").Should(BeTrue(), "waiting for LoadBalancer IP")
 
 	svc, err := k8s.GetServiceE(f.GinkgoT, kubectlOpts, opts.ServiceName)
 	Expect(err).ToNot(HaveOccurred(), "failed to get service %s: %v", opts.ServiceName, err)
