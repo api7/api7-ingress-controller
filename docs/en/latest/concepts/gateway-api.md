@@ -88,3 +88,14 @@ The fields below are specified in the Gateway API specification but are either p
 | `spec.listeners[].tls.mode`                          | Partially supported  | `Terminate` and `Passthrough` are both implemented. A `Passthrough` listener needs APISIX to be listening on that port with [`tls_passthrough`](https://apisix.apache.org/docs/apisix/stream-proxy/); the controller cannot open data plane ports itself. A single port cannot mix the two modes. Within one Gateway, listeners that disagree on `tls.mode` for one port are reported `Accepted=False` with `ProtocolConflict` and carry no routes, and a route attached to two Gateways that disagree about the same port falls back to `Terminate`, because a physical stream listen has a single mode. Two Gateways that disagree are each valid on their own, so when different routes attach to each of them no conflict is reported and every route is translated for the mode its own listener declares — only one of which the listen can honour. The controller does not configure the stream listen, so it cannot detect or resolve that: declare one `tls.mode` per port across Gateways that share a data plane. |
 | `spec.listeners[].tls.frontendValidation`            | Partially supported  | Enables downstream (client) mTLS. `caCertificateRefs` may reference a `ConfigMap` (Gateway API Core support) or a `Secret` (implementation-specific) holding the CA certificate under the `ca.crt` key; clients are then required to present a certificate signed by one of the referenced CAs. |
 | `spec.addresses`                                     | Not supported        | Controller does not read or act on `spec.addresses`.                                           |
+
+## Binding a Gateway to a data plane
+
+The controller does not deploy APISIX. A Gateway names the APISIX deployment it belongs to through `spec.infrastructure.parametersRef`, which references a [GatewayProxy](./resources.md#gateway-api-extensions) in the same namespace.
+
+Gateways that resolve to the same APISIX deployment share its addresses, ports and routing table. A route attached to one of them can therefore answer traffic sent to another, for example when both listen on the same port without a hostname, or when a wildcard hostname on one covers hostnames the other should reject. The controller does not report such overlaps between Gateways.
+
+- To isolate Gateways from each other, give each one its own GatewayProxy that points to its own APISIX deployment. With API7 Enterprise, use a separate gateway group, with its own gateway instances, for each of them.
+- To share one APISIX deployment, reference the same GatewayProxy from each Gateway and make sure that listeners on the same port use the same protocol and TLS mode and have hostnames that do not overlap.
+
+In both cases the Service in front of APISIX has to expose the listener ports and forward each of them to the APISIX port that handles its protocol.

@@ -18,7 +18,6 @@
 package api7ee
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -28,9 +27,8 @@ import (
 	"github.com/gruntwork-io/terratest/modules/retry"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"github.com/apache/apisix-ingress-controller/test/conformance/dataplane"
 	"github.com/apache/apisix-ingress-controller/test/e2e/framework"
 )
 
@@ -45,34 +43,6 @@ metadata:
 spec:
   controllerName: %s
 `, gatewayClassName, controllerName)
-
-var gatewayProxyYaml = `
-apiVersion: apisix.apache.org/v1alpha1
-kind: GatewayProxy
-metadata:
-  name: conformance-gateway-proxy
-  namespace: %s
-spec:
-  statusAddress:
-    - %s
-  provider:
-    type: ControlPlane
-    controlPlane:
-      endpoints:
-        - %s
-      auth:
-        type: AdminKey
-        adminKey:
-          value: %s
-`
-
-type GatewayProxyOpts struct {
-	StatusAddress string
-	AdminKey      string
-	AdminEndpoint string
-}
-
-var defaultGatewayProxyOpts GatewayProxyOpts
 
 func deleteNamespace(kubectl *k8s.KubectlOptions) {
 	// gateway api conformance test namespaces
@@ -128,6 +98,7 @@ func TestMain(m *testing.M) {
 	// Check and delete specific namespaces if they exist
 	kubectl := k8s.NewKubectlOptions("", "", "default")
 	deleteNamespace(kubectl)
+	dataplane.DeleteAll(true)
 
 	namespace := "apisix-conformance-test"
 
@@ -136,12 +107,34 @@ func TestMain(m *testing.M) {
 	k8s.CreateNamespace(GinkgoT(), kubectl, namespace)
 	defer k8s.DeleteNamespace(GinkgoT(), kubectl, namespace)
 
-	gatewayGroupId := f.CreateNewGatewayGroupWithIngress()
-	adminKey := f.GetAdminKey(gatewayGroupId)
+	f.DeployIngress(framework.IngressDeployOpts{
+		ControllerName: "apisix.apache.org/apisix-ingress-controller",
+		Namespace:      namespace,
+		InitSyncDelay:  1 * time.Minute,
+		ProviderType:   "api7ee",
+	})
+
+	code := m.Run()
+
+	dataplane.DeleteAll(false)
+
+	f.AfterSuite()
+
+	os.Exit(code)
+}
+
+// deployGateway isolates the Gateway on the control plane as well: the data plane
+// only serves the gateway group created for it.
+func deployGateway(namespace string, ports dataplane.Ports) (*dataplane.Dataplane, error) {
+	f := framework.GetFramework()
+	gatewayGroupID, err := f.CreateNewGatewayGroupWithIngressE()
+	if err != nil {
+		return nil, err
+	}
 
 	svc := f.DeployGateway(&framework.API7DeployOptions{
 		Namespace:              namespace,
-		GatewayGroupID:         gatewayGroupId,
+		GatewayGroupID:         gatewayGroupID,
 		DPManagerEndpoint:      framework.DPManagerTLSEndpoint,
 		SetEnv:                 true,
 		SSLKey:                 framework.TestKey,
@@ -149,117 +142,13 @@ func TestMain(m *testing.M) {
 		TLSEnabled:             true,
 		ForIngressGatewayGroup: true,
 		ServiceType:            "LoadBalancer",
-		ServiceHTTPPort:        80,
-		ServiceHTTPSPort:       443,
-		// The TLSRoute tests pin their Gateway listener to port 443 in
-		// Passthrough mode and dial the Gateway address there, so 443 has to
-		// reach the stream tls_passthrough listen rather than the HTTP ssl
-		// listen. One port cannot serve both.
-		ServiceHTTPSTargetPort: 9120,
+		ServiceHTTPPort:        ports.HTTP,
+		ServiceHTTPSPort:       ports.TLS,
+		ServiceHTTPSTargetPort: ports.TLSTarget,
 	})
-
-	if len(svc.Status.LoadBalancer.Ingress) == 0 {
-		Fail("No LoadBalancer found for the service")
-	}
-
-	address := svc.Status.LoadBalancer.Ingress[0].IP
-
-	f.DeployIngress(framework.IngressDeployOpts{
-		ControllerName: "apisix.apache.org/apisix-ingress-controller",
-		Namespace:      namespace,
-		StatusAddress:  address,
-		InitSyncDelay:  1 * time.Minute,
-		ProviderType:   "api7ee",
-	})
-
-	defaultGatewayProxyOpts = GatewayProxyOpts{
-		StatusAddress: address,
-		AdminKey:      adminKey,
+	return &dataplane.Dataplane{
+		ServiceName:   svc.Name,
 		AdminEndpoint: framework.DashboardTLSEndpoint,
-	}
-
-	patchGatewaysForConformanceTest(context.Background(), f.K8sClient)
-
-	code := m.Run()
-
-	f.AfterSuite()
-
-	os.Exit(code)
-}
-
-func patchGatewaysForConformanceTest(ctx context.Context, k8sClient client.Client) {
-	var gatewayProxyMap = make(map[string]bool)
-
-	// list all gateways and patch them
-	patchGateway := func(ctx context.Context, k8sClient client.Client) bool {
-		gatewayList := &gatewayv1.GatewayList{}
-		if err := k8sClient.List(ctx, gatewayList); err != nil {
-			return false
-		}
-
-		patched := false
-		for i := range gatewayList.Items {
-			gateway := &gatewayList.Items[i]
-
-			// check if the gateway already has infrastructure.parametersRef
-			if gateway.Spec.Infrastructure != nil &&
-				gateway.Spec.Infrastructure.ParametersRef != nil {
-				continue
-			}
-
-			GinkgoT().Logf("Patching Gateway %s", gateway.Name)
-			// check if the gateway proxy has been created, if not, create it
-			if !gatewayProxyMap[gateway.Namespace] {
-				gatewayProxy := fmt.Sprintf(gatewayProxyYaml,
-					gateway.Namespace,
-					defaultGatewayProxyOpts.StatusAddress,
-					defaultGatewayProxyOpts.AdminEndpoint,
-					defaultGatewayProxyOpts.AdminKey)
-				kubectl := k8s.NewKubectlOptions("", "", gateway.Namespace)
-				k8s.KubectlApplyFromString(GinkgoT(), kubectl, gatewayProxy)
-
-				// Mark this namespace as having a GatewayProxy
-				gatewayProxyMap[gateway.Namespace] = true
-			}
-
-			// add infrastructure.parametersRef
-			gateway.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
-				ParametersRef: &gatewayv1.LocalParametersReference{
-					Group: "apisix.apache.org",
-					Kind:  "GatewayProxy",
-					Name:  "conformance-gateway-proxy",
-				},
-			}
-
-			if err := k8sClient.Update(ctx, gateway); err != nil {
-				GinkgoT().Logf("Failed to patch Gateway %s: %v", gateway.Name, err)
-				continue
-			}
-
-			patched = true
-			GinkgoT().Logf("Successfully patched Gateway %s with GatewayProxy reference", gateway.Name)
-		}
-
-		return patched
-	}
-
-	// continuously monitor and patch gateway resources
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				// clean up the gateway proxy
-				for namespace := range gatewayProxyMap {
-					kubectl := k8s.NewKubectlOptions("", "", namespace)
-					_ = k8s.RunKubectlE(GinkgoT(), kubectl, "delete", "gatewayproxy", "conformance-gateway-proxy")
-				}
-				return
-			case <-ticker.C:
-				patchGateway(ctx, k8sClient)
-			}
-		}
-	}()
+		AdminKey:      f.GetAdminKey(gatewayGroupID),
+	}, nil
 }

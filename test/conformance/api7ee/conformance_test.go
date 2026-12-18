@@ -23,29 +23,15 @@ import (
 	"sigs.k8s.io/gateway-api/conformance"
 	conformancev1 "sigs.k8s.io/gateway-api/conformance/apis/v1"
 	"sigs.k8s.io/gateway-api/conformance/tests"
+
+	"github.com/apache/apisix-ingress-controller/test/conformance/dataplane"
 )
 
-var skippedTestsForSSL = []string{
-	// Reason: https://github.com/kubernetes-sigs/gateway-api/blob/5c5fc388829d24e8071071b01e8313ada8f15d9f/conformance/utils/suite/suite.go#L358.  SAN includes '*'
-	tests.HTTPRouteHTTPSListener.ShortName,
-	tests.HTTPRouteRedirectPortAndScheme.ShortName,
-}
-
-// The TLSRoute tests all pin their listener to mode: Passthrough, which the
-// API7 gateway serves since api7/api7-ee-3-gateway#2173. One of them cannot
-// pass here for the same reason it cannot on the APISIX provider, recorded in
-// test/conformance/conformance_test.go: every Gateway resolves to one data
-// plane address and one physical stream listen, so their SNI namespaces are
-// shared and a name no listener on the addressed Gateway accepts is still
-// answered by a sibling Gateway's route.
 var skippedTestsForKnownGaps = []string{
-	tests.TLSRouteHostnameIntersection.ShortName,
-	// Terminate mode itself is covered by TLSRouteListenerTerminateSupportedKinds
-	// and by the e2e TLSRoute suite. This provisional test additionally requires a
-	// standalone Gateway with no GatewayProxy attached to reach Accepted=True, and
-	// a stream proxy listening on the port it picks; neither holds here, so the
-	// Gateway is rejected with "gateway proxy not found" before any traffic flows.
-	tests.TLSRouteTerminateSimpleSameNamespace.ShortName,
+	// A RequestRedirect filter that sets neither scheme nor port has to keep the
+	// listener's port in the Location header. The translator leaves it out, which
+	// fails the one case here that does so on a listener other than 80 or 443.
+	tests.HTTPRouteRedirectPortAndScheme.ShortName,
 }
 
 // TODO: HTTPRoute hostname intersection and listener hostname matching
@@ -55,7 +41,6 @@ func TestGatewayAPIConformance(t *testing.T) {
 	opts.Debug = true
 	opts.CleanupBaseResources = true
 	opts.GatewayClassName = gatewayClassName
-	opts.SkipTests = append(opts.SkipTests, skippedTestsForSSL...)
 	opts.SkipTests = append(opts.SkipTests, skippedTestsForKnownGaps...)
 	opts.Implementation = conformancev1.Implementation{
 		Organization: "APISIX",
@@ -64,6 +49,8 @@ func TestGatewayAPIConformance(t *testing.T) {
 		Version:      "v2.0.0",
 		Contact:      []string{"https://github.com/apache/apisix-ingress-controller/issues"},
 	}
+
+	go dataplane.Provision(t.Context(), opts.Client, deployGateway)
 
 	conformance.RunConformanceWithOptions(t, opts)
 }
